@@ -281,6 +281,14 @@ class TranscendenceLayer(nn.Module):
             nn.Linear(cfg.d_latent, cfg.d_latent),
         )
 
+        # Learned gate: per-token sigmoid controlling how much this cycle affects z
+        # Input: current z → scalar gate per token
+        self.gate = nn.Sequential(
+            nn.Linear(cfg.d_latent, cfg.d_latent // 2),
+            nn.SiLU(),
+            nn.Linear(cfg.d_latent // 2, 1),
+        )
+
     def forward(self, decoder, z, centers, scales, edge_index, edge_features):
         """Run one transcendence cycle.
 
@@ -343,13 +351,17 @@ class TranscendenceLayer(nn.Module):
 
         bundle_repr = torch.cat(bundle_reprs, dim=0)  # [N, d_fiber]
 
-        # Stage 4: Synthesize new volume (residual)
-        # Skip connection: persistence image goes directly to synth (strong gradient to persistence)
-        synth_input = torch.cat([bundle_repr, persist_images], dim=-1)  # [N, d_fiber + d_persist*k_betti]
+        # Stage 4: Synthesize new volume (gated residual)
+        # Skip connection: persistence image goes directly to synth
+        synth_input = torch.cat([bundle_repr, persist_images], dim=-1)
         z_delta = self.volume_synth(synth_input)  # [N, d_latent]
-        z_new = z + z_delta  # Residual connection
+
+        # Per-token gate: model learns which tokens need this cycle
+        gate_val = torch.sigmoid(self.gate(z))  # [N, 1]
+        z_new = z + gate_val * z_delta
 
         return z_new, c_loss, {
             'persist_images': persist_images.detach(),
             'birth_death': birth_death.detach(),
+            'gate': gate_val.detach(),
         }
