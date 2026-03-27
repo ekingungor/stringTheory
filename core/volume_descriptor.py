@@ -31,6 +31,34 @@ def cayley_map(A: torch.Tensor) -> torch.Tensor:
     return torch.linalg.solve(I + A, I - A)
 
 
+def to_local_batched(x, center, scale, orient_params, n_ambient):
+    """Transform points to local canonical frame (batched, standalone).
+
+    x_local = diag(1/scale) @ R^T @ (x - center)
+
+    Args:
+        x: [B, N, n] points in ambient space
+        center: [B, n]
+        scale: [B, n]
+        orient_params: [B, n_orient_params]
+        n_ambient: int
+
+    Returns:
+        x_local: [B, N, n]
+    """
+    # Center
+    x_centered = x - center.unsqueeze(1)  # [B, N, n]
+
+    # Rotate (R^T @ x = x @ R for orthogonal R)
+    A = skew_symmetric(orient_params, n_ambient)  # [B, n, n]
+    R = cayley_map(A)  # [B, n, n]
+    x_rotated = torch.einsum('bni,bji->bnj', x_centered, R)  # [B, N, n]
+
+    # Scale
+    x_scaled = x_rotated / scale.unsqueeze(1)  # [B, N, n]
+    return x_scaled
+
+
 class VolumeDescriptor(nn.Module):
     """Learnable volume descriptor for a single concept.
 

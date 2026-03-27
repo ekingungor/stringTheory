@@ -65,7 +65,7 @@ class DifferentiablePersistence(nn.Module):
             nn.Linear(cfg.d_latent, cfg.n_top_features * 2),
         )
 
-    def forward(self, decoder, z, center, scale):
+    def forward(self, decoder, z, center, scale, orient_params=None):
         """Extract topological features from a volume.
 
         Args:
@@ -73,6 +73,7 @@ class DifferentiablePersistence(nn.Module):
             z: [B, d_latent]
             center: [B, n]
             scale: [B, n]
+            orient_params: [B, n_orient_params] or None
 
         Returns:
             persist_image: [B, k_betti * d_persist] persistence image
@@ -82,14 +83,22 @@ class DifferentiablePersistence(nn.Module):
         N = self.cfg.n_topo_samples
         n = self.cfg.n_ambient
 
-        # Sample points around each volume
+        # Sample points in local frame, transform to ambient, then query decoder in local
         offsets = self.sample_offsets.unsqueeze(0).expand(B, -1, -1)  # [B, N, n]
-        points = center.unsqueeze(1) + scale.unsqueeze(1) * offsets    # [B, N, n]
 
-        # Evaluate SDF at sample points
+        if orient_params is not None:
+            # Points in local frame (offsets ARE local), transform to ambient for decoder
+            # But decoder expects local frame input, so just use offsets directly
+            # The offsets sample the local frame; orientation affects how the volume
+            # sits in ambient space but the SDF is evaluated in local frame
+            local_points = offsets * scale.unsqueeze(1)  # scale in local frame
+        else:
+            local_points = offsets * scale.unsqueeze(1)
+
+        # Evaluate SDF at local points (decoder works in local frame)
         z_exp = z.unsqueeze(1).expand(-1, N, -1)  # [B, N, d_latent]
         sdf_vals = decoder(
-            points.reshape(B * N, n),
+            local_points.reshape(B * N, n),
             z_exp.reshape(B * N, -1)
         ).reshape(B, N)  # [B, N]
 
@@ -273,8 +282,9 @@ class TranscendenceLayer(nn.Module):
         self.bundle = BundleAssembler(cfg)
 
         # Stage 4: Bundle -> New Volume (residual)
-        # Takes bundle output + persistence image directly (skip connection)
-        synth_input = cfg.d_fiber + cfg.d_persist * cfg.k_betti
+        # Skip connections: bundle + persistence image + birth/death
+        bd_dim = cfg.n_top_features * 2  # flattened birth/death pairs
+        synth_input = cfg.d_fiber + cfg.d_persist * cfg.k_betti + bd_dim
         self.volume_synth = nn.Sequential(
             nn.Linear(synth_input, cfg.d_latent),
             nn.SiLU(),
@@ -289,7 +299,8 @@ class TranscendenceLayer(nn.Module):
             nn.Linear(cfg.d_latent // 2, 1),
         )
 
-    def forward(self, decoder, z, centers, scales, edge_index, edge_features):
+    def forward(self, decoder, z, centers, scales, edge_index, edge_features,
+                orient_params=None):
         """Run one transcendence cycle.
 
         Args:
@@ -308,7 +319,7 @@ class TranscendenceLayer(nn.Module):
         N = z.shape[0]
 
         # Stage 1: Extract topology from each volume
-        persist_images, birth_death = self.persistence(decoder, z, centers, scales)
+        persist_images, birth_death = self.persistence(decoder, z, centers, scales, orient_params)
         # persist_images: [N, k_betti * d_persist]
         # birth_death: [N, P, 2]
 
@@ -352,16 +363,33 @@ class TranscendenceLayer(nn.Module):
         bundle_repr = torch.cat(bundle_reprs, dim=0)  # [N, d_fiber]
 
         # Stage 4: Synthesize new volume (gated residual)
-        # Skip connection: persistence image goes directly to synth
-        synth_input = torch.cat([bundle_repr, persist_images], dim=-1)
+        # Skip connections: bundle + persistence + birth/death (all paths get gradient)
+        bd_flat = birth_death.reshape(N, -1)  # [N, P*2]
+        synth_input = torch.cat([bundle_repr, persist_images, bd_flat], dim=-1)
         z_delta = self.volume_synth(synth_input)  # [N, d_latent]
 
         # Per-token gate: model learns which tokens need this cycle
         gate_val = torch.sigmoid(self.gate(z))  # [N, 1]
         z_new = z + gate_val * z_delta
 
+        # Compute soft Betti numbers from birth/death for topo loss
+        # betti_d = sum(sigmoid(alpha * (death - birth))) per dimension
+        lifetimes = birth_death[:, :, 1] - birth_death[:, :, 0]  # [N, P]
+        # Approximate: distribute features across k_betti dims
+        # Use first k_betti features as proxies for H0, H1, H2
+        k = self.cfg.k_betti
+        P = self.cfg.n_top_features
+        soft_betti = torch.zeros(N, k, device=z.device)
+        features_per_dim = max(1, P // k)
+        for d in range(k):
+            start = d * features_per_dim
+            end = min(start + features_per_dim, P)
+            if start < P:
+                soft_betti[:, d] = torch.sigmoid(10.0 * lifetimes[:, start:end]).sum(dim=-1)
+
         return z_new, c_loss, {
             'persist_images': persist_images.detach(),
             'birth_death': birth_death.detach(),
             'gate': gate_val.detach(),
+            'soft_betti': soft_betti,  # NOT detached — needs gradient for topo loss
         }

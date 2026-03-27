@@ -127,13 +127,14 @@ class VolumeInteractionBlock(nn.Module):
         dst = knn_idx.reshape(-1)
         return torch.stack([src, dst], dim=0)
 
-    def forward(self, z, centers, scales, seq_positions):
+    def forward(self, z, centers, scales, seq_positions, orients=None):
         """
         Args:
             z: [N, d_latent]
             centers: [N, n]
             scales: [N, n]
             seq_positions: [N] position indices for causal mask
+            orients: [N, n_orient_params] or None
 
         Returns:
             z_new: [N, d_latent]
@@ -142,12 +143,14 @@ class VolumeInteractionBlock(nn.Module):
         """
         edge_index = self.build_causal_knn_graph(centers, scales, seq_positions)
 
-        # Clifford interaction features
+        # Clifford interaction features (including orient alignment)
         src, dst = edge_index[0], edge_index[1]
         edge_features = self.clifford(
             z[src], z[dst],
             centers[src], centers[dst],
             scales[src], scales[dst],
+            orients[src] if orients is not None else None,
+            orients[dst] if orients is not None else None,
         )
 
         # Sheaf diffusion with scaled residual to prevent oversmoothing
@@ -232,6 +235,8 @@ class VolumeNetFull(nn.Module):
         z_flat = z.reshape(B * L, -1)
         centers_flat = centers.reshape(B * L, -1)
         scales_flat = scales.reshape(B * L, -1)
+        orients_flat = orients.reshape(B * L, -1)
+        topo_sigs_flat = topo_sigs.reshape(B * L, -1)
 
         # Sequence positions for causal mask (within each batch element)
         seq_pos = torch.arange(L, device=token_ids.device).unsqueeze(0).expand(B, -1)
@@ -247,17 +252,23 @@ class VolumeNetFull(nn.Module):
         edge_features = None
         for block in self.interaction_blocks:
             z_flat, edge_index, edge_features = block(
-                z_flat, centers_separated, scales_flat, seq_pos_flat
+                z_flat, centers_separated, scales_flat, seq_pos_flat, orients_flat
             )
 
         # 3. Transcendence cycles
         total_cocycle_loss = torch.tensor(0.0, device=z_flat.device)
+        total_topo_loss = torch.tensor(0.0, device=z_flat.device)
         for cycle in self.transcendence_cycles:
             z_flat, c_loss, topo_info = cycle(
                 self.decoder, z_flat, centers_flat, scales_flat,
-                edge_index, edge_features
+                edge_index, edge_features, orients_flat
             )
             total_cocycle_loss = total_cocycle_loss + c_loss
+
+            # Topo loss: volume's actual topology should match its target topo_sig
+            if self.training and 'soft_betti' in topo_info:
+                topo_loss = ((topo_info['soft_betti'] - topo_sigs_flat) ** 2).mean()
+                total_topo_loss = total_topo_loss + topo_loss
 
         # 4. Readout
         z_out = z_flat.reshape(B, L, -1)
@@ -266,18 +277,19 @@ class VolumeNetFull(nn.Module):
         # 5. Auxiliary losses (only during training)
         aux_losses = {
             'cocycle': total_cocycle_loss,
+            'topo': total_topo_loss,
         }
 
         if self.training:
             eik_idx = torch.randint(0, B * L, (min(32, B * L),), device=z_flat.device)
             z_sample = z_flat[eik_idx]
-            c_sample = centers_flat[eik_idx]
             s_sample = scales_flat[eik_idx]
             n_eik = 8
+            # Sample in local frame directly (decoder works in local frame)
             eps = torch.randn(len(eik_idx), n_eik, self.cfg.n_ambient, device=z_flat.device)
-            x_eik = c_sample.unsqueeze(1) + s_sample.unsqueeze(1) * eps
+            x_local = s_sample.unsqueeze(1) * eps
             aux_losses['eikonal'] = self.decoder.eikonal_loss(
-                x_eik.reshape(-1, self.cfg.n_ambient),
+                x_local.reshape(-1, self.cfg.n_ambient),
                 z_sample.unsqueeze(1).expand(-1, n_eik, -1).reshape(-1, self.cfg.d_latent),
             )
         else:
@@ -308,13 +320,15 @@ class VolumeNetFull(nn.Module):
         # Total loss
         total = (self.cfg.w_predict * ce_loss
                  + self.cfg.w_eikonal * aux['eikonal']
-                 + self.cfg.w_cocycle * aux['cocycle'])
+                 + self.cfg.w_cocycle * aux['cocycle']
+                 + self.cfg.w_topo * aux['topo'])
 
         metrics = {
             'loss': total.item(),
             'ce_loss': ce_loss.item(),
             'eikonal': aux['eikonal'].item(),
             'cocycle': aux['cocycle'].item(),
+            'topo': aux['topo'].item(),
             'perplexity': torch.exp(ce_loss).item(),
         }
 

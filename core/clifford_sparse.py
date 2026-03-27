@@ -185,7 +185,8 @@ class CliffordInteractionFeatures(nn.Module):
         # - k_max_grade magnitude products
         # - 1 distance
         # - 1 scale ratio
-        n_raw_features = 2 * cfg.k_max_grade + 2
+        # - 1 orient alignment
+        n_raw_features = 2 * cfg.k_max_grade + 3
         self.feature_mlp = nn.Sequential(
             nn.Linear(n_raw_features, cfg.d_interact),
             nn.LayerNorm(cfg.d_interact),
@@ -220,6 +221,8 @@ class CliffordInteractionFeatures(nn.Module):
         center_j: torch.Tensor,
         scale_i: torch.Tensor,
         scale_j: torch.Tensor,
+        orient_i: torch.Tensor = None,
+        orient_j: torch.Tensor = None,
     ) -> torch.Tensor:
         """Compute Clifford interaction features between volume pairs.
 
@@ -227,6 +230,7 @@ class CliffordInteractionFeatures(nn.Module):
             z_i, z_j: [B, d_latent]
             center_i, center_j: [B, n]
             scale_i, scale_j: [B, n]
+            orient_i, orient_j: [B, n_orient_params] or None
 
         Returns:
             phi: [B, d_interact]
@@ -251,6 +255,13 @@ class CliffordInteractionFeatures(nn.Module):
         # Scale ratio
         scale_ratio = (scale_i.log() - scale_j.log()).norm(dim=-1)  # [B]
         features.append(scale_ratio)
+
+        # Orient alignment (cosine similarity of orientation params)
+        if orient_i is not None and orient_j is not None:
+            orient_cos = torch.cosine_similarity(orient_i, orient_j, dim=-1)  # [B]
+            features.append(orient_cos)
+        else:
+            features.append(torch.zeros(z_i.shape[0], device=z_i.device))
 
         raw = torch.stack(features, dim=-1)              # [B, n_raw_features]
         return self.feature_mlp(raw)                     # [B, d_interact]
