@@ -110,24 +110,17 @@ we cannot perceive.
 
 
 class Tokenizer:
-    """Subword tokenizer with compact vocabulary."""
+    """Full tiktoken vocab — dataset independent, no compact mapping."""
 
-    def __init__(self, text):
+    def __init__(self, text=None):
         self.base = tiktoken.get_encoding('cl100k_base')
-        all_tokens = self.base.encode(text)
-        unique = sorted(set(all_tokens))
-
-        self.to_compact = {t: i + 1 for i, t in enumerate(unique)}
-        self.to_base = {i + 1: t for i, t in enumerate(unique)}
-        self.to_compact[0] = 0
-        self.to_base[0] = 0
-        self.vocab_size = len(unique) + 1
+        self.vocab_size = self.base.n_vocab  # 100277
 
     def encode(self, text):
-        return [self.to_compact.get(t, 0) for t in self.base.encode(text)]
+        return self.base.encode(text, disallowed_special=())
 
     def decode(self, ids):
-        return self.base.decode([self.to_base.get(i, 0) for i in ids])
+        return self.base.decode(ids)
 
 
 class TextDataset(Dataset):
@@ -232,8 +225,14 @@ def main():
 
     # Data
     print("\nLoading data...")
-    text = download_wikitext2()
-    tokenizer = Tokenizer(text)
+    data_path = 'data/tinystories.txt' if os.path.exists('data/tinystories.txt') else None
+    if data_path:
+        text = open(data_path, 'r').read()
+        print(f"Loaded TinyStories: {len(text)/1e6:.0f}MB")
+    else:
+        text = download_wikitext2()
+    tokenizer = Tokenizer()  # full vocab, no text needed
+    print(f"Encoding corpus (this may take a moment)...")
     token_ids = tokenizer.encode(text)
     print(f"Vocab: {tokenizer.vocab_size} subword tokens")
     print(f"Corpus: {len(token_ids)} tokens")
@@ -252,6 +251,17 @@ def main():
     print(f"  Device: {cfg.device}")
 
     model = VolumeNetFull(tokenizer.vocab_size, cfg).to(cfg.device)
+
+    # Load transfer checkpoint if available (brain from previous training)
+    transfer_path = 'checkpoint_transfer.pt'
+    if os.path.exists(transfer_path):
+        transfer = torch.load(transfer_path, map_location=cfg.device, weights_only=False)
+        if transfer['vocab_size'] == tokenizer.vocab_size:
+            model.load_state_dict(transfer['model_state_dict'])
+            print(f"  Loaded brain transfer from {transfer_path}")
+        else:
+            print(f"  Transfer vocab mismatch ({transfer['vocab_size']} vs {tokenizer.vocab_size}), starting fresh")
+
     n_params = sum(p.numel() for p in model.parameters())
     print(f"  Total parameters: {n_params:,}")
 

@@ -65,7 +65,7 @@ class VolumeNetConfig:
     w_eikonal: float = 0.1
     w_cocycle: float = 0.1
     w_topo: float = 0.05
-    w_recon: float = 0.5            # fiber compression fidelity (truth = compression)
+    w_recon: float = 0.01           # fiber compression fidelity (low weight to avoid explosion)
 
     # --- Device ---
     device: str = "mps"
