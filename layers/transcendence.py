@@ -45,19 +45,24 @@ class DifferentiablePersistence(nn.Module):
         self.register_buffer('sample_offsets',
                              torch.randn(N, cfg.n_ambient) * 2.0)
 
-        # Learned feature extractor from sorted SDF values
-        # Input: sorted SDF values [N] + pairwise differences
-        self.feature_net = nn.Sequential(
-            nn.Linear(N, d * 2),
+        # Topology extractor: works directly from z (strong gradient)
+        # + SDF samples as auxiliary signal (weak but informative)
+        self.topo_from_z = nn.Sequential(
+            nn.Linear(cfg.d_latent, d * 2),
             nn.SiLU(),
-            nn.Linear(d * 2, d * kb),  # one persistence image per Betti dim
+            nn.Linear(d * 2, d * kb),
         )
 
-        # Birth/death detector: learns to identify topological transitions
+        # SDF-based refinement (additive, weaker signal)
+        self.topo_from_sdf = nn.Sequential(
+            nn.Linear(N, d * kb),
+        )
+
+        # Birth/death detector from z directly
         self.transition_detector = nn.Sequential(
-            nn.Linear(N, N),
+            nn.Linear(cfg.d_latent, cfg.d_latent),
             nn.SiLU(),
-            nn.Linear(N, cfg.n_top_features * 2),  # birth, death per feature
+            nn.Linear(cfg.d_latent, cfg.n_top_features * 2),
         )
 
     def forward(self, decoder, z, center, scale):
@@ -88,14 +93,21 @@ class DifferentiablePersistence(nn.Module):
             z_exp.reshape(B * N, -1)
         ).reshape(B, N)  # [B, N]
 
+        # Normalize SDF values per-sample to amplify differences between words
+        sdf_mean = sdf_vals.mean(dim=-1, keepdim=True)
+        sdf_std = sdf_vals.std(dim=-1, keepdim=True).clamp(min=0.01)
+        sdf_normed = (sdf_vals - sdf_mean) / sdf_std
+
         # Soft sort by SDF value (differentiable)
-        sorted_vals, _ = torch.sort(sdf_vals, dim=-1)  # [B, N]
+        sorted_vals, _ = torch.sort(sdf_normed, dim=-1)  # [B, N]
 
-        # Extract persistence image
-        persist_image = self.feature_net(sorted_vals)  # [B, k_betti * d_persist]
+        # Extract persistence image: strong path from z + weak path from SDF
+        persist_from_z = self.topo_from_z(z)             # [B, k_betti * d_persist]
+        persist_from_sdf = self.topo_from_sdf(sorted_vals)  # [B, k_betti * d_persist]
+        persist_image = persist_from_z + 0.1 * persist_from_sdf  # z dominates
 
-        # Extract birth/death pairs
-        bd_raw = self.transition_detector(sorted_vals)  # [B, n_top_features * 2]
+        # Extract birth/death pairs directly from z
+        bd_raw = self.transition_detector(z)  # [B, n_top_features * 2]
         birth_death = bd_raw.reshape(B, self.cfg.n_top_features, 2)
         # Ensure death > birth via softplus offset
         birth = birth_death[:, :, 0]
@@ -156,10 +168,12 @@ class BundleAssembler(nn.Module):
             nn.Linear(cfg.d_interact, d * d),
         )
 
-        # Attention pooling over transported fibers
-        self.attn_query = nn.Linear(d, d)
-        self.attn_key = nn.Linear(d, d)
-        self.attn_value = nn.Linear(d, d)
+        # Concat+MLP pooling (replaces attention — better gradient flow)
+        self.pool_mlp = nn.Sequential(
+            nn.Linear(d * 2, d * 2),
+            nn.SiLU(),
+            nn.Linear(d * 2, d),
+        )
 
     def compute_transitions(self, edge_features):
         """Compute transition matrices for each edge.
@@ -224,7 +238,7 @@ class BundleAssembler(nn.Module):
         return ((composed - I) ** 2).mean()
 
     def pool_fibers(self, fibers, transported_fibers):
-        """Attention-pool own fibers with transported neighbor fibers.
+        """Pool own fibers with transported neighbor fibers via concat+MLP.
 
         Args:
             fibers: [B, P, d_fiber] own fibers
@@ -233,17 +247,10 @@ class BundleAssembler(nn.Module):
         Returns:
             pooled: [B, d_fiber]
         """
-        # Combine all fibers
-        all_fibers = torch.cat([fibers, transported_fibers], dim=1)  # [B, (1+K)*P, d]
-
-        Q = self.attn_query(fibers.mean(dim=1, keepdim=True))  # [B, 1, d]
-        K = self.attn_key(all_fibers)                            # [B, M, d]
-        V = self.attn_value(all_fibers)                          # [B, M, d]
-
-        d = self.cfg.d_fiber
-        attn = torch.softmax(Q @ K.transpose(-2, -1) / (d ** 0.5), dim=-1)
-        pooled = (attn @ V).squeeze(1)  # [B, d]
-        return pooled
+        own_mean = fibers.mean(dim=1)                    # [B, d]
+        neighbor_mean = transported_fibers.mean(dim=1)   # [B, d]
+        combined = torch.cat([own_mean, neighbor_mean], dim=-1)  # [B, 2*d]
+        return self.pool_mlp(combined)                    # [B, d]
 
 
 class TranscendenceLayer(nn.Module):
@@ -266,8 +273,10 @@ class TranscendenceLayer(nn.Module):
         self.bundle = BundleAssembler(cfg)
 
         # Stage 4: Bundle -> New Volume (residual)
+        # Takes bundle output + persistence image directly (skip connection)
+        synth_input = cfg.d_fiber + cfg.d_persist * cfg.k_betti
         self.volume_synth = nn.Sequential(
-            nn.Linear(cfg.d_fiber, cfg.d_latent),
+            nn.Linear(synth_input, cfg.d_latent),
             nn.SiLU(),
             nn.Linear(cfg.d_latent, cfg.d_latent),
         )
@@ -335,7 +344,9 @@ class TranscendenceLayer(nn.Module):
         bundle_repr = torch.cat(bundle_reprs, dim=0)  # [N, d_fiber]
 
         # Stage 4: Synthesize new volume (residual)
-        z_delta = self.volume_synth(bundle_repr)  # [N, d_latent]
+        # Skip connection: persistence image goes directly to synth (strong gradient to persistence)
+        synth_input = torch.cat([bundle_repr, persist_images], dim=-1)  # [N, d_fiber + d_persist*k_betti]
+        z_delta = self.volume_synth(synth_input)  # [N, d_latent]
         z_new = z + z_delta  # Residual connection
 
         return z_new, c_loss, {

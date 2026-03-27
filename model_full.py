@@ -150,11 +150,11 @@ class VolumeInteractionBlock(nn.Module):
             scales[src], scales[dst],
         )
 
-        # Sheaf diffusion
+        # Sheaf diffusion with scaled residual to prevent oversmoothing
         h = self.to_stalk(z)
         for step in self.diffusion_steps:
             h = step(h, edge_index, edge_features)
-        z_new = self.norm(z + self.from_stalk(h))
+        z_new = self.norm(z + 0.1 * self.from_stalk(h))
 
         return z_new, edge_index, edge_features
 
@@ -252,12 +252,21 @@ class VolumeNetFull(nn.Module):
 
         # 3. Transcendence cycles
         total_cocycle_loss = torch.tensor(0.0, device=z_flat.device)
+        total_topo_loss = torch.tensor(0.0, device=z_flat.device)
         for cycle in self.transcendence_cycles:
             z_flat, c_loss, topo_info = cycle(
                 self.decoder, z_flat, centers_flat, scales_flat,
                 edge_index, edge_features
             )
             total_cocycle_loss = total_cocycle_loss + c_loss
+
+            # Topology diversity loss: encourage different words to have
+            # different persistence images (prevent collapse)
+            if self.training:
+                pi = topo_info['persist_images']  # [N, d_persist*k_betti]
+                # Maximize variance across words (= minimize negative variance)
+                pi_var = pi.var(dim=0).mean()
+                total_topo_loss = total_topo_loss - pi_var  # negative = maximize
 
         # 4. Readout
         z_out = z_flat.reshape(B, L, -1)
@@ -266,6 +275,7 @@ class VolumeNetFull(nn.Module):
         # 5. Auxiliary losses (only during training)
         aux_losses = {
             'cocycle': total_cocycle_loss,
+            'topo_diversity': total_topo_loss if self.training else torch.tensor(0.0, device=z_flat.device),
         }
 
         if self.training:
@@ -308,13 +318,15 @@ class VolumeNetFull(nn.Module):
         # Total loss
         total = (self.cfg.w_predict * ce_loss
                  + self.cfg.w_eikonal * aux['eikonal']
-                 + self.cfg.w_cocycle * aux['cocycle'])
+                 + self.cfg.w_cocycle * aux['cocycle']
+                 + self.cfg.w_topo * aux['topo_diversity'])
 
         metrics = {
             'loss': total.item(),
             'ce_loss': ce_loss.item(),
             'eikonal': aux['eikonal'].item(),
             'cocycle': aux['cocycle'].item(),
+            'topo_div': aux['topo_diversity'].item(),
             'perplexity': torch.exp(ce_loss).item(),
         }
 

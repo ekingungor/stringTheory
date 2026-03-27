@@ -41,8 +41,8 @@ class SheafDiffusionLayer(nn.Module):
             nn.Linear(d, d),
         )
 
-        # Learned step size
-        self.alpha = nn.Parameter(torch.tensor(0.1))
+        # Learned step size — start very small to prevent oversmoothing
+        self.alpha = nn.Parameter(torch.tensor(0.01))
 
     def forward(
         self,
