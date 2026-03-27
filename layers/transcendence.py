@@ -272,31 +272,52 @@ class TranscendenceLayer(nn.Module):
         super().__init__()
         self.cfg = cfg
 
-        # Stage 1: Continuous -> Discrete
+        # Stage 1: Continuous -> Discrete (topology extraction)
         self.persistence = DifferentiablePersistence(cfg)
 
-        # Stage 2: Discrete -> Fibers
-        self.fiber_extractor = FiberExtractor(cfg)
-
-        # Stage 3: Fibers -> Bundle
-        self.bundle = BundleAssembler(cfg)
-
-        # Stage 4: Bundle -> New Volume (residual)
-        # Skip connections: bundle + persistence image + birth/death
-        bd_dim = cfg.n_top_features * 2  # flattened birth/death pairs
-        synth_input = cfg.d_fiber + cfg.d_persist * cfg.k_betti + bd_dim
-        self.volume_synth = nn.Sequential(
-            nn.Linear(synth_input, cfg.d_latent),
+        # Stage 2+3: Fiber transport via direct z transformation (short path)
+        # Transition function: transforms neighbor z for transport (per-edge)
+        self.transition = nn.Sequential(
+            nn.Linear(cfg.d_interact, cfg.d_latent * cfg.d_latent),
+        )
+        # Pool own z with transported neighbor z's
+        self.neighbor_pool = nn.Sequential(
+            nn.Linear(cfg.d_latent * 2, cfg.d_latent),
             nn.SiLU(),
-            nn.Linear(cfg.d_latent, cfg.d_latent),
         )
 
+        # Stage 4: Gated fusion of direct (topology) + relational (neighbors)
+        bd_dim = cfg.n_top_features * 2
+        direct_dim = cfg.d_persist * cfg.k_betti + bd_dim
+
+        # Direct path: this volume's topology
+        self.direct_proj = nn.Sequential(
+            nn.Linear(direct_dim, cfg.d_latent),
+            nn.SiLU(),
+        )
+        # Fusion gate
+        self.fusion_gate = nn.Sequential(
+            nn.Linear(cfg.d_latent * 2, cfg.d_latent),
+            nn.Sigmoid(),
+        )
+        # Final synthesis
+        self.volume_synth = nn.Linear(cfg.d_latent, cfg.d_latent)
+
         # Learned gate: per-token sigmoid controlling how much this cycle affects z
-        # Input: current z → scalar gate per token
         self.gate = nn.Sequential(
             nn.Linear(cfg.d_latent, cfg.d_latent // 2),
             nn.SiLU(),
             nn.Linear(cfg.d_latent // 2, 1),
+        )
+
+        # Fiber autoencoder: z → persist_images (encoder, already exists above)
+        # persist_images is the compressed "fiber" representation
+        # Decoder: persist_images → z_hat (reconstruction)
+        persist_dim = cfg.d_persist * cfg.k_betti
+        self.fiber_decoder = nn.Sequential(
+            nn.Linear(persist_dim, cfg.d_latent),
+            nn.SiLU(),
+            nn.Linear(cfg.d_latent, cfg.d_latent),
         )
 
     def forward(self, decoder, z, centers, scales, edge_index, edge_features,
@@ -317,56 +338,42 @@ class TranscendenceLayer(nn.Module):
             topo_features: dict with persistence info for logging
         """
         N = z.shape[0]
+        d = self.cfg.d_latent
 
         # Stage 1: Extract topology from each volume
         persist_images, birth_death = self.persistence(decoder, z, centers, scales, orient_params)
-        # persist_images: [N, k_betti * d_persist]
-        # birth_death: [N, P, 2]
 
-        # Stage 2: Convert to fiber descriptors
-        fibers = self.fiber_extractor(persist_images, birth_death)
-        # fibers: [N, P, d_fiber]
-
-        # Stage 3: Build bundle with transitions
-        transitions = self.bundle.compute_transitions(edge_features)
-        # transitions: [E, d_fiber, d_fiber]
-
-        # Cocycle loss
-        c_loss = self.bundle.cocycle_loss(transitions, edge_index, N)
-
-        # Transport fibers across edges and pool
+        # Stage 2+3: Transport neighbor z's via learned transitions (short, direct path)
         src, dst = edge_index[0], edge_index[1]
-        P = fibers.shape[1]
+        E = edge_index.shape[1]
 
-        # For each node, gather transported fibers from neighbors
-        bundle_reprs = []
-        for i in range(N):
-            # Find edges where i is the destination
-            mask = (dst == i)
-            if mask.any():
-                neighbor_idx = src[mask]        # neighbors of i
-                edge_idx = mask.nonzero().squeeze(-1)
-                g = transitions[edge_idx]        # [K, d, d]
-                neighbor_fibers = fibers[neighbor_idx]  # [K, P, d]
-                # Transport: g @ fiber for each fiber
-                transported = torch.einsum('kij,kpj->kpi', g, neighbor_fibers)
-                transported_flat = transported.reshape(1, -1, self.cfg.d_fiber)
-            else:
-                transported_flat = torch.zeros(1, 1, self.cfg.d_fiber, device=z.device)
+        # Per-edge transition matrices from Clifford interaction features
+        g = self.transition(edge_features).reshape(E, d, d)  # [E, d, d]
+        g = g + torch.eye(d, device=g.device).unsqueeze(0)   # init near identity
 
-            pooled = self.bundle.pool_fibers(
-                fibers[i:i+1],
-                transported_flat
-            )
-            bundle_reprs.append(pooled)
+        # Transport: apply transition to neighbor z
+        z_transported = torch.einsum('eij,ej->ei', g, z[src])  # [E, d]
 
-        bundle_repr = torch.cat(bundle_reprs, dim=0)  # [N, d_fiber]
+        # Cocycle-like loss: g should be near-orthogonal
+        c_loss = ((g @ g.transpose(-2, -1) - torch.eye(d, device=g.device).unsqueeze(0)) ** 2).mean()
 
-        # Stage 4: Synthesize new volume (gated residual)
-        # Skip connections: bundle + persistence + birth/death (all paths get gradient)
-        bd_flat = birth_death.reshape(N, -1)  # [N, P*2]
-        synth_input = torch.cat([bundle_repr, persist_images, bd_flat], dim=-1)
-        z_delta = self.volume_synth(synth_input)  # [N, d_latent]
+        # Pool transported neighbors for each node
+        relational = torch.zeros(N, d, device=z.device)
+        counts = torch.zeros(N, 1, device=z.device)
+        relational.scatter_add_(0, dst.unsqueeze(1).expand(-1, d), z_transported)
+        counts.scatter_add_(0, dst.unsqueeze(1), torch.ones(E, 1, device=z.device))
+        relational = relational / counts.clamp(min=1)  # mean pool
+
+        # Pool own z with neighbor mean
+        relational = self.neighbor_pool(torch.cat([z, relational], dim=-1))  # [N, d]
+
+        # Stage 4: Gated fusion of direct (topology) + relational (neighbors)
+        bd_flat = birth_death.reshape(N, -1)
+        direct = self.direct_proj(torch.cat([persist_images, bd_flat], dim=-1))  # [N, d]
+
+        # Fusion
+        fusion = self.fusion_gate(torch.cat([direct, relational], dim=-1))
+        z_delta = self.volume_synth(direct + fusion * relational)
 
         # Per-token gate: model learns which tokens need this cycle
         gate_val = torch.sigmoid(self.gate(z))  # [N, 1]
@@ -387,9 +394,15 @@ class TranscendenceLayer(nn.Module):
             if start < P:
                 soft_betti[:, d] = torch.sigmoid(10.0 * lifetimes[:, start:end]).sum(dim=-1)
 
+        # Fiber autoencoder: reconstruct z from persist_images
+        # This IS "truth = compression fidelity"
+        z_hat = self.fiber_decoder(persist_images)  # [N, d_latent]
+        recon_loss = ((z.detach() - z_hat) ** 2).mean()  # detach target to avoid collapse
+
         return z_new, c_loss, {
             'persist_images': persist_images.detach(),
             'birth_death': birth_death.detach(),
             'gate': gate_val.detach(),
-            'soft_betti': soft_betti,  # NOT detached — needs gradient for topo loss
+            'soft_betti': soft_betti,
+            'recon_loss': recon_loss,  # fiber compression fidelity
         }

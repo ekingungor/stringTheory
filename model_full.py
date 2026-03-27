@@ -95,6 +95,9 @@ class VolumeInteractionBlock(nn.Module):
             SheafDiffusionLayer(cfg) for _ in range(cfg.t_sheaf)
         ])
 
+        # Learned sheaf residual scale (init 0.1, model can increase if needed)
+        self.sheaf_scale = nn.Parameter(torch.tensor(0.1))
+
         self.norm = nn.LayerNorm(cfg.d_latent)
 
     def build_causal_knn_graph(self, centers, scales, seq_positions):
@@ -153,11 +156,11 @@ class VolumeInteractionBlock(nn.Module):
             orients[dst] if orients is not None else None,
         )
 
-        # Sheaf diffusion with scaled residual to prevent oversmoothing
+        # Sheaf diffusion with learned residual scale
         h = self.to_stalk(z)
         for step in self.diffusion_steps:
             h = step(h, edge_index, edge_features)
-        z_new = self.norm(z + 0.1 * self.from_stalk(h))
+        z_new = self.norm(z + self.sheaf_scale * self.from_stalk(h))
 
         return z_new, edge_index, edge_features
 
@@ -258,6 +261,7 @@ class VolumeNetFull(nn.Module):
         # 3. Transcendence cycles
         total_cocycle_loss = torch.tensor(0.0, device=z_flat.device)
         total_topo_loss = torch.tensor(0.0, device=z_flat.device)
+        total_recon_loss = torch.tensor(0.0, device=z_flat.device)
         for cycle in self.transcendence_cycles:
             z_flat, c_loss, topo_info = cycle(
                 self.decoder, z_flat, centers_flat, scales_flat,
@@ -270,6 +274,16 @@ class VolumeNetFull(nn.Module):
                 topo_loss = ((topo_info['soft_betti'] - topo_sigs_flat) ** 2).mean()
                 total_topo_loss = total_topo_loss + topo_loss
 
+            # Fiber reconstruction loss: truth = compression fidelity
+            if 'recon_loss' in topo_info:
+                total_recon_loss = total_recon_loss + topo_info['recon_loss']
+
+        # Normalize by cycle count
+        n_cycles = len(self.transcendence_cycles)
+        total_recon_loss = total_recon_loss / max(n_cycles, 1)
+        total_topo_loss = total_topo_loss / max(n_cycles, 1)
+        total_cocycle_loss = total_cocycle_loss / max(n_cycles, 1)
+
         # 4. Readout
         z_out = z_flat.reshape(B, L, -1)
         logits = self.readout(z_out)
@@ -278,6 +292,7 @@ class VolumeNetFull(nn.Module):
         aux_losses = {
             'cocycle': total_cocycle_loss,
             'topo': total_topo_loss,
+            'recon': total_recon_loss,
         }
 
         if self.training:
@@ -321,7 +336,8 @@ class VolumeNetFull(nn.Module):
         total = (self.cfg.w_predict * ce_loss
                  + self.cfg.w_eikonal * aux['eikonal']
                  + self.cfg.w_cocycle * aux['cocycle']
-                 + self.cfg.w_topo * aux['topo'])
+                 + self.cfg.w_topo * aux['topo']
+                 + self.cfg.w_recon * aux['recon'])
 
         metrics = {
             'loss': total.item(),
@@ -329,6 +345,7 @@ class VolumeNetFull(nn.Module):
             'eikonal': aux['eikonal'].item(),
             'cocycle': aux['cocycle'].item(),
             'topo': aux['topo'].item(),
+            'recon': aux['recon'].item(),
             'perplexity': torch.exp(ce_loss).item(),
         }
 
