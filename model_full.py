@@ -168,25 +168,54 @@ class VolumeInteractionBlock(nn.Module):
 # --- Volume Readout (Section 3.7) ---
 
 class VolumeReadout(nn.Module):
-    """Convert volume representations back to token logits."""
+    """Volume-aware readout: prediction goes THROUGH volume geometry.
+
+    Instead of using z as a flat vector, we probe the volume's shape
+    via the SDF decoder and use the resulting fingerprint for prediction.
+    This forces volumes to be clear (sharp boundaries) and distinct
+    (different shapes) because the readout DEPENDS on volume geometry.
+    """
 
     def __init__(self, vocab_size: int, cfg: VolumeNetConfig):
         super().__init__()
+        self.cfg = cfg
+        n_probes = cfg.n_topo_samples  # reuse same count as persistence
+
+        # Fixed probe points in ambient space (shared across all volumes)
+        self.register_buffer('probes', torch.randn(n_probes, cfg.n_ambient))
+
+        # Fingerprint = SDF values at probe points (n_probes) + z
+        fingerprint_dim = n_probes + cfg.d_latent
+
         self.head = nn.Sequential(
-            nn.LayerNorm(cfg.d_latent),
-            nn.Linear(cfg.d_latent, cfg.d_model),
+            nn.LayerNorm(fingerprint_dim),
+            nn.Linear(fingerprint_dim, cfg.d_model),
             nn.SiLU(),
             nn.Linear(cfg.d_model, vocab_size),
         )
 
-    def forward(self, z):
+    def forward(self, z, decoder):
         """
         Args:
             z: [B, L, d_latent]
+            decoder: ImplicitDecoder
         Returns:
             logits: [B, L, vocab_size]
         """
-        return self.head(z)
+        B, L, d = z.shape
+        N = self.probes.shape[0]
+
+        # Probe each volume: evaluate SDF at fixed points
+        # probes: [N, n_ambient], z: [B, L, d_latent]
+        z_exp = z.reshape(B * L, 1, d).expand(-1, N, -1).reshape(B * L * N, d)
+        probes_exp = self.probes.unsqueeze(0).expand(B * L, -1, -1).reshape(B * L * N, -1)
+
+        sdf_vals = decoder(probes_exp, z_exp).reshape(B, L, N)  # [B, L, N]
+
+        # Fingerprint = SDF values + z (residual connection preserves z info)
+        fingerprint = torch.cat([sdf_vals, z], dim=-1)  # [B, L, N + d_latent]
+
+        return self.head(fingerprint)
 
 
 # --- Full Model ---
@@ -284,9 +313,9 @@ class VolumeNetFull(nn.Module):
         total_topo_loss = total_topo_loss / max(n_cycles, 1)
         total_cocycle_loss = total_cocycle_loss / max(n_cycles, 1)
 
-        # 4. Readout
+        # 4. Readout (volume-aware: goes through SDF decoder)
         z_out = z_flat.reshape(B, L, -1)
-        logits = self.readout(z_out)
+        logits = self.readout(z_out, self.decoder)
 
         # 5. Auxiliary losses (only during training)
         aux_losses = {
