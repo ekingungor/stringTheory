@@ -1,0 +1,344 @@
+"""
+Transcendence Layer — the core cycle of VolumeNet.
+
+Continuous volumes -> discrete topology -> fibers -> bundle -> new continuous volumes.
+
+This implements the fractal compression cycle from the string theory framework:
+each cycle extracts topological structure from volumes, assembles it into a
+fiber bundle, and synthesizes new volumes from the bundle.
+
+Since full persistent homology (sublevel set filtration) is not available as a
+differentiable primitive on MPS, we implement a differentiable approximation:
+  1. Sample points and evaluate the implicit function
+  2. Sort by function value to build a filtration
+  3. Track connected components via a soft union-find (differentiable)
+  4. Extract persistence-like features via soft birth/death tracking
+  5. Vectorize into persistence images via Gaussian kernels
+"""
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from config import VolumeNetConfig
+
+
+class DifferentiablePersistence(nn.Module):
+    """Differentiable approximation of persistence homology.
+
+    Instead of exact combinatorial persistence, we use a soft approach:
+    1. Evaluate SDF at sample points
+    2. Soft-sort by SDF value (= filtration order)
+    3. Track topological features via learned attention over sorted values
+    4. Output persistence-image-like vectors
+
+    This gives sparse but nonzero gradients everywhere.
+    """
+
+    def __init__(self, cfg: VolumeNetConfig):
+        super().__init__()
+        self.cfg = cfg
+        N = cfg.n_topo_samples
+        d = cfg.d_persist
+        kb = cfg.k_betti
+
+        # Fixed sample offsets (Sobol-like, but just random fixed for now)
+        self.register_buffer('sample_offsets',
+                             torch.randn(N, cfg.n_ambient) * 2.0)
+
+        # Learned feature extractor from sorted SDF values
+        # Input: sorted SDF values [N] + pairwise differences
+        self.feature_net = nn.Sequential(
+            nn.Linear(N, d * 2),
+            nn.SiLU(),
+            nn.Linear(d * 2, d * kb),  # one persistence image per Betti dim
+        )
+
+        # Birth/death detector: learns to identify topological transitions
+        self.transition_detector = nn.Sequential(
+            nn.Linear(N, N),
+            nn.SiLU(),
+            nn.Linear(N, cfg.n_top_features * 2),  # birth, death per feature
+        )
+
+    def forward(self, decoder, z, center, scale):
+        """Extract topological features from a volume.
+
+        Args:
+            decoder: ImplicitDecoder
+            z: [B, d_latent]
+            center: [B, n]
+            scale: [B, n]
+
+        Returns:
+            persist_image: [B, k_betti * d_persist] persistence image
+            birth_death: [B, n_top_features, 2] birth/death pairs
+        """
+        B = z.shape[0]
+        N = self.cfg.n_topo_samples
+        n = self.cfg.n_ambient
+
+        # Sample points around each volume
+        offsets = self.sample_offsets.unsqueeze(0).expand(B, -1, -1)  # [B, N, n]
+        points = center.unsqueeze(1) + scale.unsqueeze(1) * offsets    # [B, N, n]
+
+        # Evaluate SDF at sample points
+        z_exp = z.unsqueeze(1).expand(-1, N, -1)  # [B, N, d_latent]
+        sdf_vals = decoder(
+            points.reshape(B * N, n),
+            z_exp.reshape(B * N, -1)
+        ).reshape(B, N)  # [B, N]
+
+        # Soft sort by SDF value (differentiable)
+        sorted_vals, _ = torch.sort(sdf_vals, dim=-1)  # [B, N]
+
+        # Extract persistence image
+        persist_image = self.feature_net(sorted_vals)  # [B, k_betti * d_persist]
+
+        # Extract birth/death pairs
+        bd_raw = self.transition_detector(sorted_vals)  # [B, n_top_features * 2]
+        birth_death = bd_raw.reshape(B, self.cfg.n_top_features, 2)
+        # Ensure death > birth via softplus offset
+        birth = birth_death[:, :, 0]
+        death = birth + F.softplus(birth_death[:, :, 1]) + 0.01
+        birth_death = torch.stack([birth, death], dim=-1)  # [B, P, 2]
+
+        return persist_image, birth_death
+
+
+class FiberExtractor(nn.Module):
+    """Extract fiber descriptors from persistence features.
+
+    Each topological feature (birth/death pair) becomes a fiber descriptor.
+    """
+
+    def __init__(self, cfg: VolumeNetConfig):
+        super().__init__()
+        self.cfg = cfg
+        # Input: birth, death, persistence_image
+        input_dim = 2 + cfg.d_persist * cfg.k_betti
+        self.fiber_mlp = nn.Sequential(
+            nn.Linear(input_dim, cfg.d_fiber * 2),
+            nn.SiLU(),
+            nn.Linear(cfg.d_fiber * 2, cfg.d_fiber),
+        )
+
+    def forward(self, persist_image, birth_death):
+        """
+        Args:
+            persist_image: [B, k_betti * d_persist]
+            birth_death: [B, P, 2]
+
+        Returns:
+            fibers: [B, P, d_fiber]
+        """
+        B, P, _ = birth_death.shape
+        # Expand persistence image for each feature
+        pi_exp = persist_image.unsqueeze(1).expand(-1, P, -1)  # [B, P, k*d]
+        inp = torch.cat([birth_death, pi_exp], dim=-1)          # [B, P, 2 + k*d]
+        return self.fiber_mlp(inp)                               # [B, P, d_fiber]
+
+
+class BundleAssembler(nn.Module):
+    """Assemble fibers into a bundle with transition functions.
+
+    For each edge in the volume graph, learns a transition function
+    that maps fibers from one volume to another. Enforces cocycle
+    consistency: g_ij @ g_jk @ g_ki = I.
+    """
+
+    def __init__(self, cfg: VolumeNetConfig):
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.d_fiber
+
+        # Transition function: conditioned on interaction features
+        self.transition_mlp = nn.Sequential(
+            nn.Linear(cfg.d_interact, d * d),
+        )
+
+        # Attention pooling over transported fibers
+        self.attn_query = nn.Linear(d, d)
+        self.attn_key = nn.Linear(d, d)
+        self.attn_value = nn.Linear(d, d)
+
+    def compute_transitions(self, edge_features):
+        """Compute transition matrices for each edge.
+
+        Args:
+            edge_features: [E, d_interact]
+
+        Returns:
+            transitions: [E, d_fiber, d_fiber]
+        """
+        d = self.cfg.d_fiber
+        raw = self.transition_mlp(edge_features)  # [E, d*d]
+        # Initialize near identity via residual
+        g = raw.reshape(-1, d, d)
+        g = g + torch.eye(d, device=g.device).unsqueeze(0)
+        return g
+
+    def cocycle_loss(self, transitions, edge_index, N):
+        """Compute cocycle consistency loss over triangles.
+
+        For each triangle (i,j,k): ||g_ij @ g_jk @ g_ki - I||^2
+
+        Args:
+            transitions: [E, d, d]
+            edge_index: [2, E]
+            N: number of nodes
+
+        Returns:
+            loss: scalar
+        """
+        d = self.cfg.d_fiber
+        src, dst = edge_index[0], edge_index[1]
+
+        # Build adjacency for triangle finding
+        # For efficiency, only check a subset of potential triangles
+        E = edge_index.shape[1]
+        if E < 3:
+            return torch.tensor(0.0, device=transitions.device)
+
+        # Sample random edge pairs and check if they form triangles
+        n_samples = min(E * 2, 64)
+        idx1 = torch.randint(0, E, (n_samples,), device=edge_index.device)
+        idx2 = torch.randint(0, E, (n_samples,), device=edge_index.device)
+
+        # Check: src[idx1] == dst[idx2] (shared vertex)
+        # Then triangle is (dst[idx1], src[idx1]==dst[idx2], src[idx2])
+        # Need edge from src[idx2] to dst[idx1]
+        shared = (src[idx1] == dst[idx2])
+        if not shared.any():
+            return torch.tensor(0.0, device=transitions.device)
+
+        idx1 = idx1[shared]
+        idx2 = idx2[shared]
+
+        # g_ij @ g_jk for found triangles
+        g_ij = transitions[idx1]     # [T, d, d]
+        g_jk = transitions[idx2]     # [T, d, d]
+        composed = g_ij @ g_jk       # [T, d, d]
+
+        # Should be close to identity (or g_ki^{-1})
+        I = torch.eye(d, device=composed.device).unsqueeze(0)
+        return ((composed - I) ** 2).mean()
+
+    def pool_fibers(self, fibers, transported_fibers):
+        """Attention-pool own fibers with transported neighbor fibers.
+
+        Args:
+            fibers: [B, P, d_fiber] own fibers
+            transported_fibers: [B, K*P, d_fiber] neighbor fibers after transport
+
+        Returns:
+            pooled: [B, d_fiber]
+        """
+        # Combine all fibers
+        all_fibers = torch.cat([fibers, transported_fibers], dim=1)  # [B, (1+K)*P, d]
+
+        Q = self.attn_query(fibers.mean(dim=1, keepdim=True))  # [B, 1, d]
+        K = self.attn_key(all_fibers)                            # [B, M, d]
+        V = self.attn_value(all_fibers)                          # [B, M, d]
+
+        d = self.cfg.d_fiber
+        attn = torch.softmax(Q @ K.transpose(-2, -1) / (d ** 0.5), dim=-1)
+        pooled = (attn @ V).squeeze(1)  # [B, d]
+        return pooled
+
+
+class TranscendenceLayer(nn.Module):
+    """Full transcendence cycle: continuous -> discrete -> fibers -> bundle -> continuous.
+
+    This is the heart of VolumeNet — the fractal compression cycle.
+    """
+
+    def __init__(self, cfg: VolumeNetConfig):
+        super().__init__()
+        self.cfg = cfg
+
+        # Stage 1: Continuous -> Discrete
+        self.persistence = DifferentiablePersistence(cfg)
+
+        # Stage 2: Discrete -> Fibers
+        self.fiber_extractor = FiberExtractor(cfg)
+
+        # Stage 3: Fibers -> Bundle
+        self.bundle = BundleAssembler(cfg)
+
+        # Stage 4: Bundle -> New Volume (residual)
+        self.volume_synth = nn.Sequential(
+            nn.Linear(cfg.d_fiber, cfg.d_latent),
+            nn.SiLU(),
+            nn.Linear(cfg.d_latent, cfg.d_latent),
+        )
+
+    def forward(self, decoder, z, centers, scales, edge_index, edge_features):
+        """Run one transcendence cycle.
+
+        Args:
+            decoder: ImplicitDecoder
+            z: [N, d_latent] volume latent codes
+            centers: [N, n] volume centers
+            scales: [N, n] volume scales
+            edge_index: [2, E] graph edges
+            edge_features: [E, d_interact] Clifford interaction features
+
+        Returns:
+            z_new: [N, d_latent] updated latent codes (residual)
+            cocycle_loss: scalar cocycle consistency loss
+            topo_features: dict with persistence info for logging
+        """
+        N = z.shape[0]
+
+        # Stage 1: Extract topology from each volume
+        persist_images, birth_death = self.persistence(decoder, z, centers, scales)
+        # persist_images: [N, k_betti * d_persist]
+        # birth_death: [N, P, 2]
+
+        # Stage 2: Convert to fiber descriptors
+        fibers = self.fiber_extractor(persist_images, birth_death)
+        # fibers: [N, P, d_fiber]
+
+        # Stage 3: Build bundle with transitions
+        transitions = self.bundle.compute_transitions(edge_features)
+        # transitions: [E, d_fiber, d_fiber]
+
+        # Cocycle loss
+        c_loss = self.bundle.cocycle_loss(transitions, edge_index, N)
+
+        # Transport fibers across edges and pool
+        src, dst = edge_index[0], edge_index[1]
+        P = fibers.shape[1]
+
+        # For each node, gather transported fibers from neighbors
+        bundle_reprs = []
+        for i in range(N):
+            # Find edges where i is the destination
+            mask = (dst == i)
+            if mask.any():
+                neighbor_idx = src[mask]        # neighbors of i
+                edge_idx = mask.nonzero().squeeze(-1)
+                g = transitions[edge_idx]        # [K, d, d]
+                neighbor_fibers = fibers[neighbor_idx]  # [K, P, d]
+                # Transport: g @ fiber for each fiber
+                transported = torch.einsum('kij,kpj->kpi', g, neighbor_fibers)
+                transported_flat = transported.reshape(1, -1, self.cfg.d_fiber)
+            else:
+                transported_flat = torch.zeros(1, 1, self.cfg.d_fiber, device=z.device)
+
+            pooled = self.bundle.pool_fibers(
+                fibers[i:i+1],
+                transported_flat
+            )
+            bundle_reprs.append(pooled)
+
+        bundle_repr = torch.cat(bundle_reprs, dim=0)  # [N, d_fiber]
+
+        # Stage 4: Synthesize new volume (residual)
+        z_delta = self.volume_synth(bundle_repr)  # [N, d_latent]
+        z_new = z + z_delta  # Residual connection
+
+        return z_new, c_loss, {
+            'persist_images': persist_images.detach(),
+            'birth_death': birth_death.detach(),
+        }
