@@ -184,8 +184,9 @@ class VolumeReadout(nn.Module):
         # Fixed probe points in ambient space (shared across all volumes)
         self.register_buffer('probes', torch.randn(n_probes, cfg.n_ambient))
 
-        # Fingerprint = SDF values at probe points (n_probes) + z
-        fingerprint_dim = n_probes + cfg.d_latent
+        # Fingerprint = SDF values ONLY — no z residual
+        # Forces ALL prediction to go through volume geometry
+        fingerprint_dim = n_probes
 
         self.head = nn.Sequential(
             nn.LayerNorm(fingerprint_dim),
@@ -212,10 +213,8 @@ class VolumeReadout(nn.Module):
 
         sdf_vals = decoder(probes_exp, z_exp).reshape(B, L, N)  # [B, L, N]
 
-        # Fingerprint = SDF values + z (residual connection preserves z info)
-        fingerprint = torch.cat([sdf_vals, z], dim=-1)  # [B, L, N + d_latent]
-
-        return self.head(fingerprint)
+        # SDF only — no z bypass. Volume shape IS the representation.
+        return self.head(sdf_vals)
 
 
 # --- Full Model ---
