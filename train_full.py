@@ -12,7 +12,7 @@ from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 import tiktoken
 from config import VolumeNetConfig
-from model_full import VolumeNetFull
+from models.volume_net_full import VolumeNetFull
 
 
 # --- Data ---

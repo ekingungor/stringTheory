@@ -9,7 +9,7 @@ import torch
 import numpy as np
 import matplotlib.pyplot as plt
 from config import VolumeNetConfig
-from model import VolumeNet
+from models.volume_net import VolumeNet
 from data.wordnet_loader import build_concept_graph
 
 

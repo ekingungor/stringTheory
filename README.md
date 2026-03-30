@@ -50,7 +50,7 @@ VolumeReadout            — queries shared SDF decoder; logits from geometry
 | Sheaf diffusion | `layers/sheaf_diffusion.py` | Asymmetric edge restriction maps; avoids oversmoothing |
 | Differentiable CSG | `layers/set_operations.py` | Smooth union/intersection/containment via LogSumExp |
 | Transcendence cycle | `layers/transcendence.py` | Persistent homology → fiber extractor → bundle assembler |
-| Full model | `model_full.py` | End-to-end pipeline; returns logits + aux losses |
+| Full model | `models/volume_net_full.py` | End-to-end pipeline; returns logits + aux losses |
 
 ### Loss function
 
@@ -110,7 +110,7 @@ seq_len     = 32    # context window
 
 ## Theoretical background
 
-The architecture is grounded in a formal framework developed from first principles — see [`FRAMEWORK.md`](FRAMEWORK.md) for the definitions and [`DESIGN.md`](DESIGN.md) for the full architecture spec with justifications.
+The architecture is grounded in a formal framework developed from first principles — see [`docs/FRAMEWORK.md`](docs/FRAMEWORK.md) for the definitions and [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture spec with justifications.
 
 Core claims:
 - **Meaning = topological validity** of a volume structure
@@ -133,14 +133,16 @@ Core claims:
 │   └── transcendence.py        # Persistence → fiber bundle → volume cycle
 ├── data/
 │   └── wordnet_loader.py       # WordNet hypernym dataset builder
-├── model.py                    # Option B: containment-supervised
-├── model_lm.py                 # Option A: language model
-├── model_full.py               # Option C: full architecture
+├── models/
+│   ├── volume_net.py           # Option B: containment-supervised
+│   ├── volume_net_lm.py        # Option A: language model
+│   └── volume_net_full.py      # Option C: full architecture with transcendence
+├── docs/
+│   ├── DESIGN.md               # Full architecture specification
+│   └── FRAMEWORK.md            # Theoretical foundations
 ├── train.py / train_lm.py / train_full.py
 ├── visualize.py                # 2D SDF slices, PCA centers, containment heatmaps
-├── config.py                   # All hyperparameters
-├── DESIGN.md                   # Full architecture specification
-└── FRAMEWORK.md                # Theoretical foundations
+└── config.py                   # All hyperparameters
 ```
 
 ---

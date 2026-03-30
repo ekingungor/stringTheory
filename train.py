@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 from config import VolumeNetConfig
-from model import VolumeNet
+from models.volume_net import VolumeNet
 from data.wordnet_loader import create_dataloaders
 
 

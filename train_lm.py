@@ -10,7 +10,7 @@ from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 import tiktoken
 from config import VolumeNetConfig
-from model_lm import VolumeNetLM
+from models.volume_net_lm import VolumeNetLM
 
 
 # --- Corpus ---
