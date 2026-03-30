@@ -110,7 +110,7 @@ seq_len     = 32    # context window
 
 ## Theoretical background
 
-The architecture is grounded in a formal framework developed from first principles — see [`docs/FRAMEWORK.md`](docs/FRAMEWORK.md) for the definitions and [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture spec with justifications.
+The architecture is grounded in a formal framework developed from first principles — see [`FRAMEWORK.md`](FRAMEWORK.md) for the definitions and [`DESIGN.md`](DESIGN.md) for the full architecture spec with justifications.
 
 Core claims:
 - **Meaning = topological validity** of a volume structure
@@ -137,9 +137,8 @@ Core claims:
 │   ├── volume_net.py           # Option B: containment-supervised
 │   ├── volume_net_lm.py        # Option A: language model
 │   └── volume_net_full.py      # Option C: full architecture with transcendence
-├── docs/
-│   ├── DESIGN.md               # Full architecture specification
-│   └── FRAMEWORK.md            # Theoretical foundations
+├── DESIGN.md                       # Full architecture specification
+├── FRAMEWORK.md                    # Theoretical foundations
 ├── train.py / train_lm.py / train_full.py
 ├── visualize.py                # 2D SDF slices, PCA centers, containment heatmaps
 └── config.py                   # All hyperparameters

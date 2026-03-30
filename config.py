@@ -52,6 +52,10 @@ class VolumeNetConfig:
     d_model: int = 192
     n_embed_layers: int = 2
 
+    # --- WordNet (Option B) ---
+    n_wordnet_concepts: int = 2000
+    train_split: float = 0.8
+
     # --- Training ---
     batch_size: int = 4
     seq_len: int = 32
@@ -62,6 +66,7 @@ class VolumeNetConfig:
 
     # --- Loss weights ---
     w_predict: float = 1.0          # primary: next token prediction
+    w_containment: float = 1.0      # containment BCE (Option B)
     w_eikonal: float = 0.1
     w_cocycle: float = 0.1
     w_topo: float = 0.05
