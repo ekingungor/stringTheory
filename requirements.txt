@@ -1,4 +1,7 @@
 torch>=2.0
-nltk
 numpy
 tqdm
+nltk
+tiktoken
+matplotlib
+scipy

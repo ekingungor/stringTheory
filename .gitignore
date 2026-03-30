@@ -1,6 +1,21 @@
-checkpoint_rolling.pt
-checkpoint_best.pt
-checkpoint_transfer.pt
-lm_model.pt
+# Model checkpoints
+checkpoint_*.pt
+*.pt
+*.pth
+
+# Python cache
 __pycache__/
 *.pyc
+*.pyo
+
+# Data (large text corpora)
+data/*.txt
+data/*.json
+
+# Generated visualizations
+*.png
+*.jpg
+
+# Environment
+.DS_Store
+.env
